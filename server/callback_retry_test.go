@@ -105,7 +105,7 @@ func TestExpiredCallbackRetryAfterPayment(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			notifier := newNotifier(e.app.cfg, reopened)
+			notifier := newNotifier(e.app.cfg, reopened, e.app.alerts)
 			paid := deliver(notifier, "paid", 0, http.StatusNoContent)
 			paidAt, _ := paid["paid_at"].(float64)
 			if paid["actual_amount"] != txn.Amount || paid["binance_order_id"] != txn.OrderID || paid["binance_txn_id"] != txn.TransactionID ||

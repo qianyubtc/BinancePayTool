@@ -20,6 +20,7 @@ type App struct {
 	st       *Store
 	matcher  *Matcher
 	notifier *Notifier
+	alerts   *alertSink
 	mux      *http.ServeMux
 
 	nonceMu sync.Mutex
@@ -40,10 +41,12 @@ func newApp(cfg *Config) (*App, error) {
 		return nil, err
 	}
 	st.key = deriveKey(cfg.APIAuthKey)
+	opsAlerts := newAlerts(cfg)
 	a := &App{
 		cfg: cfg, st: st,
-		matcher:  newMatcher(cfg, st),
-		notifier: newNotifier(cfg, st),
+		alerts:   opsAlerts,
+		matcher:  newMatcher(cfg, st, opsAlerts),
+		notifier: newNotifier(cfg, st, opsAlerts),
 		nonces:   map[string]int64{},
 		rl:       map[string][]int64{},
 		qrCache:  map[string][]byte{},

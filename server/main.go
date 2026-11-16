@@ -47,6 +47,8 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go app.alerts.run(ctx)
+	go app.notifier.monitorBacklog(ctx)
 	go app.matcher.run(ctx)
 	go app.notifier.run(ctx)
 

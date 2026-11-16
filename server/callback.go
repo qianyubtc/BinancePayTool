@@ -15,13 +15,48 @@ import (
 var cbSchedule = []int64{0, 15, 60, 300, 900, 3600, 10800} // 秒
 
 type Notifier struct {
-	cfg *Config
-	st  *Store
-	hc  *http.Client
+	cfg        *Config
+	st         *Store
+	hc         *http.Client
+	alerts     *alertSink
+	backlogged bool // 仅由独立的积压监控协程更新
 }
 
-func newNotifier(cfg *Config, st *Store) *Notifier {
-	return &Notifier{cfg: cfg, st: st, hc: &http.Client{Timeout: 10 * time.Second}}
+func newNotifier(cfg *Config, st *Store, alerts *alertSink) *Notifier {
+	return &Notifier{cfg: cfg, st: st, alerts: alerts, hc: &http.Client{Timeout: 10 * time.Second}}
+}
+
+func (n *Notifier) monitorBacklog(ctx context.Context) {
+	ticker := time.NewTicker(backlogCheckInterval)
+	defer ticker.Stop()
+	for {
+		n.checkBacklog(ctx, nowMs())
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (n *Notifier) checkBacklog(ctx context.Context, now int64) {
+	delay, err := n.st.OldestCallbackDelay(ctx, now)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[error] 检查回调积压失败: %v", err)
+		}
+		return
+	}
+	backlogged := delay >= backlogThreshold.Milliseconds()
+	if n.backlogged == backlogged {
+		return
+	}
+	n.backlogged = backlogged
+	status := "resolved"
+	if backlogged {
+		status = "firing"
+	}
+	n.alerts.emit(alertEvent{Type: "callback_backlog", Status: status, OverdueSeconds: delay / 1000})
 }
 
 func (n *Notifier) run(ctx context.Context) {
@@ -103,7 +138,9 @@ func (n *Notifier) message(j cbJob) (callbackMessage, error) {
 
 func (n *Notifier) deliver(j cbJob) {
 	if j.CallbackURL == "" {
-		n.st.CallbackDone(j.ID)
+		if err := n.st.CallbackDone(j.ID); err != nil {
+			log.Printf("[error] 更新空回调任务失败 id=%d: %v", j.ID, err)
+		}
 		return
 	}
 	p, err := n.message(j)
@@ -136,7 +173,10 @@ func (n *Notifier) deliver(j cbJob) {
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		n.st.CallbackDone(j.ID)
+		if err := n.st.CallbackDone(j.ID); err != nil {
+			log.Printf("[error] 保存回调成功状态失败 id=%d: %v", j.ID, err)
+			return
+		}
 		log.Printf("[info] 回调成功 order=%s event=%s → %s", j.OrderID, j.Event, j.CallbackURL)
 		return
 	}
@@ -145,11 +185,22 @@ func (n *Notifier) deliver(j cbJob) {
 
 func (n *Notifier) retry(j cbJob, errStr string) {
 	next := j.Attempt + 1
-	if next >= len(cbSchedule) {
-		n.st.CallbackRetry(j.ID, next, 0, errStr, true)
-		log.Printf("[warn] 回调放弃 order=%s attempts=%d lastErr=%s", j.OrderID, next, errStr)
+	giveUp := next >= len(cbSchedule)
+	var nextAt int64
+	if !giveUp {
+		nextAt = nowMs() + cbSchedule[next]*1000
+	}
+	updated, err := n.st.CallbackRetry(j.ID, next, nextAt, errStr, giveUp)
+	if err != nil {
+		log.Printf("[error] 保存回调重试状态失败 id=%d: %v", j.ID, err)
 		return
 	}
-	n.st.CallbackRetry(j.ID, next, nowMs()+cbSchedule[next]*1000, errStr, false)
+	if !updated {
+		return
+	}
+	if giveUp {
+		n.alerts.emit(alertEvent{Type: "callback_retries_exhausted", Status: "firing", CallbackID: j.ID, OrderID: j.OrderID, Event: j.Event, Attempts: next})
+		return
+	}
 	log.Printf("[warn] 回调失败将重试 order=%s attempt=%d err=%s", j.OrderID, next, errStr)
 }

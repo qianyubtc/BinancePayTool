@@ -191,8 +191,13 @@ func (a *App) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := a.matcher.Claim(o, req.BinanceOrderID)
+	if errors.Is(err, errFetchHistory) {
+		fail(w, http.StatusBadGateway, "ERR_INTERNAL", "查询币安流水失败，请稍后再试")
+		return
+	}
 	if err != nil {
-		fail(w, 502, "ERR_INTERNAL", "查询币安流水失败，请稍后再试")
+		log.Printf("[error] 回填核验失败 order=%s: %v", o.ID, err)
+		fail(w, http.StatusServiceUnavailable, "ERR_INTERNAL", "暂时无法核验到账，请稍后重试，勿重复付款")
 		return
 	}
 	ok(w, map[string]any{"code": res.Code, "status": res.Status})

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sort"
 	"strconv"
@@ -12,6 +13,8 @@ import (
 )
 
 const defaultAccountID = "default"
+
+var errFetchHistory = errors.New("查询币安流水失败")
 
 // defaultAccount 把 config.env 里的收款账号包装成 Account，与动态账号统一处理。
 func defaultAccount(cfg *Config) *Account {
@@ -33,14 +36,16 @@ type accountState struct {
 // ① 唯一金额精确匹配 ② 备注含 note_code ③ 收银页回填币安订单编号（claim）。
 // 不同账号的流水与订单严格隔离。
 type Matcher struct {
-	cfg  *Config
-	st   *Store
-	mu   sync.Mutex
-	accs map[string]*accountState
+	cfg           *Config
+	st            *Store
+	mu            sync.Mutex
+	accs          map[string]*accountState
+	alerts        *alertSink
+	fetchFailures map[string]int // 按账号计数，密钥更换后沿用，成功时清除
 }
 
-func newMatcher(cfg *Config, st *Store) *Matcher {
-	m := &Matcher{cfg: cfg, st: st, accs: map[string]*accountState{}}
+func newMatcher(cfg *Config, st *Store, alerts *alertSink) *Matcher {
+	m := &Matcher{cfg: cfg, st: st, alerts: alerts, accs: map[string]*accountState{}, fetchFailures: map[string]int{}}
 	m.accs[defaultAccountID] = &accountState{acc: defaultAccount(cfg), bc: newBinanceClient(cfg)}
 	return m
 }
@@ -145,6 +150,7 @@ func (m *Matcher) fetchWindow(as *accountState, startMs int64) ([]payTxn, error)
 	for page := 0; page < 5; page++ {
 		txns, err := as.bc.PayTransactions(startMs, endMs, 100)
 		if err != nil {
+			m.recordFetch(as, false)
 			return nil, err
 		}
 		minT := int64(0)
@@ -168,7 +174,32 @@ func (m *Matcher) fetchWindow(as *accountState, startMs int64) ([]payTxn, error)
 		endMs = minT - 1
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].Time < all[j].Time })
+	m.recordFetch(as, true)
 	return all, nil
+}
+
+// 轮询与回填共用计数。整段分页读取完成后才算成功。
+func (m *Matcher) recordFetch(as *accountState, success bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := as.acc.ID
+	if m.accs[id] != as {
+		return // 旧凭据上的在途请求
+	}
+	failures := m.fetchFailures[id]
+	if success {
+		delete(m.fetchFailures, id)
+		if failures >= fetchFailureThreshold {
+			m.alerts.emit(alertEvent{Type: "payment_history_fetch_failed", Status: "resolved", AccountID: id})
+		}
+		return
+	}
+	if failures < fetchFailureThreshold {
+		m.fetchFailures[id] = failures + 1
+		if failures+1 == fetchFailureThreshold {
+			m.alerts.emit(alertEvent{Type: "payment_history_fetch_failed", Status: "firing", AccountID: id, ConsecutiveFailures: failures + 1})
+		}
+	}
 }
 
 // scan 扫描一个账号：没有待核销订单就不调币安接口（省权重）。返回是否真的拉取了流水。
@@ -291,6 +322,9 @@ func (m *Matcher) applyTxn(as *accountState, t payTxn) error {
 		return nil
 	}
 	ok, err := m.st.Finish(o, "paid", matchedBy, t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
+	if errors.Is(err, ErrState) {
+		return nil
+	}
 	if ok {
 		log.Printf("[info] 订单 %s 已支付（%s 匹配）account=%s binanceOrderId=%s amount=%s %s", o.ID, matchedBy, as.acc.ID, t.OrderID, fmtAmount(amt), cur)
 	}
@@ -348,7 +382,7 @@ func (m *Matcher) Claim(o *Order, binanceOrderID string) (claimResult, error) {
 	if hit == nil {
 		fresh, err := m.fetchWindow(as, o.CreatedAt)
 		if err != nil {
-			return claimResult{}, err
+			return claimResult{}, fmt.Errorf("%w: %w", errFetchHistory, err)
 		}
 		m.mu.Lock()
 		as.cache, as.cacheAt = fresh, nowMs()
@@ -387,6 +421,9 @@ func (m *Matcher) Claim(o *Order, binanceOrderID string) (claimResult, error) {
 		return claimResult{Code: "UNDERPAID", Status: o.Status}, nil
 	}
 	ok, err := m.st.Finish(o, "paid", "claim", t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
+	if errors.Is(err, ErrState) {
+		return m.currentClaimResult(o, binanceOrderID, "STATE")
+	}
 	if err != nil {
 		return claimResult{}, err
 	}

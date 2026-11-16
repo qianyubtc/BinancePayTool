@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -366,15 +367,21 @@ func (s *Store) Finish(o *Order, status, matchedBy, binanceOrderID, binanceTxnID
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO consumed(binance_order_id,order_id,at) VALUES(?,?,?)`, binanceOrderID, o.ID, now); err != nil {
-		return false, nil // 已被消费（唯一键冲突），不视为错误
+	result, err := tx.Exec(`INSERT INTO consumed(binance_order_id,order_id,at) VALUES(?,?,?)
+		ON CONFLICT(binance_order_id) DO NOTHING`, binanceOrderID, o.ID, now)
+	if err != nil {
+		return false, err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil || inserted == 0 {
+		return false, err
 	}
 	settled, err := scanOrder(tx.QueryRow(`UPDATE orders SET status=?, matched_by=?, binance_order_id=?, binance_txn_id=?, payer_id=?, payer_name=?, payer_binance_id=?, counterparty_id=?,
 		actual_amount=?, paid_at=?, overpaid=? WHERE id=? AND status IN ('pending','expired') RETURNING `+orderCols,
 		status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID,
 		actual, now, boolInt(actual > o.PayAmount), o.ID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil // 订单已被其他流水处理
+		return false, ErrState // 本次流水的插入随事务回滚
 	}
 	if err != nil {
 		return false, err
@@ -525,18 +532,33 @@ func (s *Store) DueCallbacks(limit int) ([]cbJob, error) {
 	return out, rows.Err()
 }
 
+// next_at 包含正常重试的退避时间，只统计已经到期的真实商户通知。
+func (s *Store) OldestCallbackDelay(ctx context.Context, now int64) (int64, error) {
+	var delay int64
+	err := s.db.QueryRowContext(ctx, `SELECT ? - c.next_at FROM callbacks c JOIN orders o ON o.id=c.order_id
+		WHERE c.done=0 AND c.next_at<=? AND o.callback_url<>'' ORDER BY c.next_at LIMIT 1`, now, now).Scan(&delay)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return delay, err
+}
+
 func (s *Store) CallbackDone(id int64) error {
 	_, err := s.db.Exec(`UPDATE callbacks SET done=1, last_err='' WHERE id=?`, id)
 	return err
 }
 
-func (s *Store) CallbackRetry(id int64, attempt int, nextAt int64, lastErr string, giveUp bool) error {
+func (s *Store) CallbackRetry(id int64, attempt int, nextAt int64, lastErr string, giveUp bool) (bool, error) {
 	if giveUp {
-		_, err := s.db.Exec(`UPDATE callbacks SET done=1, attempt=?, last_err=? WHERE id=?`, attempt, "GIVE_UP: "+lastErr, id)
-		return err
+		lastErr = "GIVE_UP: " + lastErr
 	}
-	_, err := s.db.Exec(`UPDATE callbacks SET attempt=?, next_at=?, last_err=? WHERE id=?`, attempt, nextAt, lastErr, id)
-	return err
+	result, err := s.db.Exec(`UPDATE callbacks SET done=?, attempt=?, next_at=?, last_err=?
+		WHERE id=? AND done=0 AND attempt=?`, boolInt(giveUp), attempt, nextAt, lastErr, id, attempt-1)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 // ---------- 收款账号 ----------

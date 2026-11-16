@@ -72,3 +72,17 @@ sudo journalctl -u bpaygate -f      # 看到「监听 0.0.0.0:8080」即正常
 
 替换二进制后 `sudo systemctl restart bpaygate`。数据库 schema 自动迁移（`CREATE IF NOT EXISTS`）。
 核对线上版本：本机从目标提交用上面的可复现命令构建，`sha256sum` 与服务器上 `/opt/bpaygate/bpaygate` 一致即为同一份代码。
+
+## 7. 支付运维告警
+
+告警自动写入网关日志。使用 systemd 的实例可用 `journalctl -u bpaygate -g '\[alert\]' -f` 查看，其他实例替换服务名即可。`/healthz` 继续用于进程存活检查。
+
+| 事件类型 | 触发条件 | 后续处理 |
+|---|---|---|
+| `payment_history_fetch_failed` | 同一收款账号连续 3 次拉取流水失败。自动轮询和回填按实际发出的整次查询计数，空闲跳过和缓存命中均不计数。 | 告警带 `account_id`。检查该账号的币安连接和只读凭据。下一次成功拉取时发出 `resolved`。 |
+| `callback_backlog` | 启动时及之后每 15 秒独立检查一次。有商户回调已到计划投递时间，仍等待至少 60 秒。正常退避中的任务、已完成任务和无回调地址的订单不参与。 | `overdue_seconds` 是最老到期任务的超时秒数。等待低于阈值后发出 `resolved`。 |
+| `callback_retries_exhausted` | 同一回调的 7 次投递均失败，且队列已保存最终失败状态。 | 按 `order_id`、`callback_id` 和 `event` 核对商户接收记录与履约情况。SQLite 的 `callbacks.last_err` 保留以 `GIVE_UP:` 开头的最后一次错误。 |
+
+流水拉取和回调积压只在进入或退出告警状态时通知。去重状态保存在进程内，网关重启后重新观察。重试耗尽按回调任务在落库时通知。每条日志的 `[alert]` 后是 JSON，含 `type`、`status`、`instance`（网关监听地址）和 `timestamp`（毫秒）。
+
+可选设置 `ALERT_WEBHOOK_URL`，由独立协程向运维接收端 POST 同一份 JSON。HTTP 2xx 表示接收成功。每次通知尝试一次，超时 5 秒。内存队列可缓冲 64 条。接收端故障或队列已满时可从服务日志查回告警。运维接收端与商户订单的 `callback_url` 分别配置。

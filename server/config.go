@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ type Config struct {
 	SuffixMode     string
 	DBPath         string
 	LogLevel       string
+
+	AlertWebhookURL string
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -94,6 +97,14 @@ func loadConfig(path string) (*Config, error) {
 		SuffixMode:     get("SUFFIX_MODE", "add"),
 		DBPath:         get("DB_PATH", "./bpaygate.db"),
 		LogLevel:       strings.ToLower(get("LOG_LEVEL", "info")),
+
+		AlertWebhookURL: strings.TrimSpace(get("ALERT_WEBHOOK_URL", "")),
+	}
+	if c.AlertWebhookURL != "" {
+		u, err := url.Parse(c.AlertWebhookURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return nil, errors.New("ALERT_WEBHOOK_URL 须为 HTTP(S) 地址")
+		}
 	}
 	for _, cur := range strings.Split(get("CURRENCIES", "USDT,USDC"), ",") {
 		cur = strings.ToUpper(strings.TrimSpace(cur))
