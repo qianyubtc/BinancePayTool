@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -60,10 +61,12 @@ type Account struct {
 }
 
 type cbJob struct {
-	ID      int64
-	OrderID string
-	Event   string
-	Attempt int
+	ID          int64
+	OrderID     string
+	Event       string
+	Attempt     int
+	Payload     []byte
+	CallbackURL string
 }
 
 type Store struct {
@@ -141,6 +144,7 @@ var migrations = []string{
 	`ALTER TABLE orders ADD COLUMN payer_binance_id TEXT`,
 	`ALTER TABLE orders ADD COLUMN counterparty_id TEXT`,
 	`CREATE INDEX IF NOT EXISTS idx_orders_account ON orders(account_id, status)`,
+	`ALTER TABLE callbacks ADD COLUMN payload BLOB`,
 }
 
 func openStore(path string) (*Store, error) {
@@ -365,23 +369,21 @@ func (s *Store) Finish(o *Order, status, matchedBy, binanceOrderID, binanceTxnID
 	if _, err := tx.Exec(`INSERT INTO consumed(binance_order_id,order_id,at) VALUES(?,?,?)`, binanceOrderID, o.ID, now); err != nil {
 		return false, nil // 已被消费（唯一键冲突），不视为错误
 	}
-	res, err := tx.Exec(`UPDATE orders SET status=?, matched_by=?, binance_order_id=?, binance_txn_id=?, payer_id=?, payer_name=?, payer_binance_id=?, counterparty_id=?,
-		actual_amount=?, paid_at=?, overpaid=? WHERE id=? AND status IN ('pending','expired')`,
+	settled, err := scanOrder(tx.QueryRow(`UPDATE orders SET status=?, matched_by=?, binance_order_id=?, binance_txn_id=?, payer_id=?, payer_name=?, payer_binance_id=?, counterparty_id=?,
+		actual_amount=?, paid_at=?, overpaid=? WHERE id=? AND status IN ('pending','expired') RETURNING `+orderCols,
 		status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID,
-		actual, now, boolInt(actual > o.PayAmount), o.ID)
+		actual, now, boolInt(actual > o.PayAmount), o.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // 订单已被其他流水处理
+	}
 	if err != nil {
 		return false, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return false, nil // 订单已被其他流水处理
 	}
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO cooldown(currency,amount,until) VALUES(?,?,?)`,
 		o.Currency, o.PayAmount, now+cooldownSec*1000); err != nil {
 		return false, err
 	}
-	event := status // paid / underpaid
-	if _, err := tx.Exec(`INSERT INTO callbacks(order_id,event,next_at) VALUES(?,?,?)`, o.ID, event, now); err != nil {
+	if err := enqueueCallback(tx, settled, now); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -402,26 +404,35 @@ func (s *Store) ExpireDue(cooldownSec int64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := nowMs()
-	rows, err := s.db.Query(`SELECT `+orderCols+` FROM orders WHERE status='pending' AND expires_at < ?`, now)
+	rows, err := s.db.Query(`SELECT id FROM orders WHERE status='pending' AND expires_at < ?`, now)
 	if err != nil {
 		return 0, err
 	}
-	var due []*Order
+	var due []string
 	for rows.Next() {
-		o, err := scanOrder(rows)
-		if err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		due = append(due, o)
+		due = append(due, id)
 	}
 	rows.Close()
-	for _, o := range due {
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	expired := 0
+	for _, id := range due {
 		tx, err := s.db.Begin()
 		if err != nil {
 			return 0, err
 		}
-		if _, err := tx.Exec(`UPDATE orders SET status='expired' WHERE id=? AND status='pending'`, o.ID); err != nil {
+		o, err := scanOrder(tx.QueryRow(`UPDATE orders SET status='expired' WHERE id=? AND status='pending' RETURNING `+orderCols, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			tx.Rollback()
+			continue
+		}
+		if err != nil {
 			tx.Rollback()
 			return 0, err
 		}
@@ -430,15 +441,16 @@ func (s *Store) ExpireDue(cooldownSec int64) (int, error) {
 			tx.Rollback()
 			return 0, err
 		}
-		if _, err := tx.Exec(`INSERT INTO callbacks(order_id,event,next_at) VALUES(?, 'expired', ?)`, o.ID, now); err != nil {
+		if err := enqueueCallback(tx, o, now); err != nil {
 			tx.Rollback()
 			return 0, err
 		}
 		if err := tx.Commit(); err != nil {
 			return 0, err
 		}
+		expired++
 	}
-	return len(due), nil
+	return expired, nil
 }
 
 // CloseOrder 商户主动关单。
@@ -484,8 +496,20 @@ func (s *Store) Consumed(binanceOrderID string) (bool, error) {
 	return true, nil
 }
 
+// 订单状态与当时的回调业务字段在同一事务内提交，投递失败也能按原事件重试。
+func enqueueCallback(tx *sql.Tx, o *Order, now int64) error {
+	payload, err := json.Marshal(callbackFor(o, o.Status))
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO callbacks(order_id,event,next_at,payload) VALUES(?,?,?,?)`, o.ID, o.Status, now, payload)
+	return err
+}
+
 func (s *Store) DueCallbacks(limit int) ([]cbJob, error) {
-	rows, err := s.db.Query(`SELECT id,order_id,event,attempt FROM callbacks WHERE done=0 AND next_at<=? ORDER BY id LIMIT ?`, nowMs(), limit)
+	rows, err := s.db.Query(`SELECT c.id,c.order_id,c.event,c.attempt,c.payload,COALESCE(o.callback_url,'')
+		FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id
+		WHERE c.done=0 AND c.next_at<=? ORDER BY c.id LIMIT ?`, nowMs(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +517,7 @@ func (s *Store) DueCallbacks(limit int) ([]cbJob, error) {
 	var out []cbJob
 	for rows.Next() {
 		var j cbJob
-		if err := rows.Scan(&j.ID, &j.OrderID, &j.Event, &j.Attempt); err != nil {
+		if err := rows.Scan(&j.ID, &j.OrderID, &j.Event, &j.Attempt, &j.Payload, &j.CallbackURL); err != nil {
 			return nil, err
 		}
 		out = append(out, j)

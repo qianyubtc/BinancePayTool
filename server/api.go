@@ -177,20 +177,22 @@ func (a *App) accountFor(id string) (*Account, error) {
 	return a.st.GetAccount(id)
 }
 
-func (a *App) orderJSON(o *Order) map[string]any {
+func (a *App) writeOrder(w http.ResponseWriter, o *Order) {
+	acc, err := a.accountFor(o.AccountID)
+	if err != nil {
+		log.Printf("[error] 读取订单 %s 的收款账号 %s 失败: %v", o.ID, o.AccountID, err)
+		fail(w, http.StatusServiceUnavailable, "ERR_INTERNAL", "收款账号暂时不可用，请稍后按原商户单号查询订单")
+		return
+	}
 	actual := ""
 	if o.ActualAmount > 0 {
 		actual = fmtAmount(o.ActualAmount)
 	}
-	uid, link, email := a.cfg.BinanceUID, a.cfg.ReceiveLink, a.cfg.ReceiveEmail
-	if acc, err := a.accountFor(o.AccountID); err == nil {
-		uid, link, email = acc.UID, acc.ReceiveLink, acc.ReceiveEmail
-	}
-	return map[string]any{
+	ok(w, map[string]any{
 		"order_id":          o.ID,
 		"account_id":        o.AccountID,
-		"receive_link":      link,
-		"receive_email":     email,
+		"receive_link":      acc.ReceiveLink,
+		"receive_email":     acc.ReceiveEmail,
 		"merchant_order_id": o.MerchantOrderID,
 		"status":            o.Status,
 		"currency":          o.Currency,
@@ -199,7 +201,7 @@ func (a *App) orderJSON(o *Order) map[string]any {
 		"actual_amount":     actual,
 		"note_code":         o.NoteCode,
 		"pay_url":           a.cfg.BaseURL + "/pay/" + o.Token,
-		"receive_uid":       uid,
+		"receive_uid":       acc.UID,
 		"matched_by":        o.MatchedBy,
 		"binance_order_id":  o.BinanceOrderID,
 		"binance_txn_id":    o.BinanceTxnID,
@@ -210,7 +212,7 @@ func (a *App) orderJSON(o *Order) map[string]any {
 		"created_at":        o.CreatedAt,
 		"expires_at":        o.ExpiresAt,
 		"paid_at":           o.PaidAt,
-	}
+	})
 }
 
 type createReq struct {
@@ -268,7 +270,7 @@ func (a *App) handleCreate(w http.ResponseWriter, r *http.Request, body []byte) 
 		}
 		if err != nil {
 			log.Printf("[error] 读取账号 %s 失败: %v", accID, err)
-			fail(w, 500, "ERR_INTERNAL", "内部错误")
+			fail(w, http.StatusServiceUnavailable, "ERR_INTERNAL", "收款账号暂时不可用，请稍后重试")
 			return
 		}
 	}
@@ -287,7 +289,7 @@ func (a *App) handleCreate(w http.ResponseWriter, r *http.Request, body []byte) 
 		return
 	}
 	log.Printf("[info] 新订单 %s account=%s %s %s 应付 %s", o.ID, o.AccountID, o.Currency, fmtAmount(o.BaseAmount), fmtAmount(o.PayAmount))
-	ok(w, a.orderJSON(o))
+	a.writeOrder(w, o)
 }
 
 func (a *App) handleGet(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -300,7 +302,7 @@ func (a *App) handleGet(w http.ResponseWriter, r *http.Request, _ []byte) {
 		fail(w, 500, "ERR_INTERNAL", "内部错误")
 		return
 	}
-	ok(w, a.orderJSON(o))
+	a.writeOrder(w, o)
 }
 
 func (a *App) handleGetByMerchant(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -313,7 +315,7 @@ func (a *App) handleGetByMerchant(w http.ResponseWriter, r *http.Request, _ []by
 		fail(w, 500, "ERR_INTERNAL", "内部错误")
 		return
 	}
-	ok(w, a.orderJSON(o))
+	a.writeOrder(w, o)
 }
 
 func (a *App) handleClose(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -330,7 +332,7 @@ func (a *App) handleClose(w http.ResponseWriter, r *http.Request, _ []byte) {
 		fail(w, 500, "ERR_INTERNAL", "内部错误")
 		return
 	}
-	ok(w, a.orderJSON(o))
+	a.writeOrder(w, o)
 }
 
 // clientIP 取访客 IP。直连时用 RemoteAddr；TRUST_PROXY 开启时依次信任

@@ -35,8 +35,8 @@ string_to_sign = timestamp + "\n" + nonce + "\n" + SHA256_HEX(body)
 ```
 
 商户校验：时间戳偏差 ≤300 秒、签名一致（常数时间比较）。校验通过返回 HTTP 2xx 即视为成功；
-否则网关按 `0s, 15s, 60s, 5m, 15m, 1h, 3h` 重试 7 次后放弃。**回调可能重复投递，商户须按
-`order_id` 幂等处理。**
+否则网关按 `0s, 15s, 60s, 5m, 15m, 1h, 3h` 的间隔投递，最多尝试 7 次。**同一订单可能分别收到过期和支付成功通知，每种通知也可能重复。**
+商户应按 `order_id` 保证支付成功只发货一次。先收到 `expired`，仍应处理后续的 `paid`。已收到 `paid` 的订单再收到 `expired` 时，应保留已支付状态。需核对当前状态时可查单。
 
 ## 2. 接口
 
@@ -76,6 +76,8 @@ string_to_sign = timestamp + "\n" + nonce + "\n" + SHA256_HEX(body)
 
 付款方标识三个字段：`counterparty_id` 来自流水的 `counterpartyId`，每条流水都有，是**付款方的稳定标识**，做身份锚定 / 风控请用它；`payer_binance_id` 来自 `payerInfo.binanceId`，部分流水缺失，为空串；`payer_id` 是兼容字段（`binanceId` 优先、缺失时退回 `counterpartyId`，两者命名空间不同，同一付款人可能得到两个值），老接入方可继续使用。
 也可用 `GET /api/v1/orders/by-merchant/{merchant_order_id}` 按商户单号查询。
+
+动态收款账号的资料暂时无法读取时，订单接口返回 HTTP 503 和 `ERR_INTERNAL`，响应中没有收款指引。创建或关闭订单收到此错误时，操作可能已经完成。账号恢复后请先按原商户单号查单。若创建时未落单，可用同一商户单号重试。
 
 ### 2.3 关闭订单 `POST /api/v1/orders/{order_id}/close`
 
@@ -159,6 +161,7 @@ string_to_sign = timestamp + "\n" + nonce + "\n" + SHA256_HEX(body)
 ```
 
 `expired`：超时未支付。`underpaid` 保留用于兼容历史少付终态订单；新版本不再因自动匹配或公开回填的少付流水进入该终态，也不生成新的 `underpaid` 回调。
+回调的业务字段反映事件发生时的订单。同一事件重试时，这些字段保持一致。过期通知中的 `status` 始终为 `expired`，实收金额、流水编号和付款方标识为空，`paid_at` 为 0。请求头 `X-BPG-Timestamp` 和正文的 `timestamp` 使用本次投递时间，每次投递使用新的 nonce 并重新签名。
 少付不会被累计抵扣；如已发生少付，商户应核对实际流水并人工决定处理方式，勿要求买家盲目重复付款。
 
 ## 4. 订单状态机

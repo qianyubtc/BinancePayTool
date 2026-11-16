@@ -44,53 +44,82 @@ func (n *Notifier) run(ctx context.Context) {
 	}
 }
 
-func callbackPayload(o *Order, event string) ([]byte, error) {
-	actual := ""
+type callbackMessage struct {
+	Event           string `json:"event"`
+	OrderID         string `json:"order_id"`
+	AccountID       string `json:"account_id"`
+	MerchantOrderID string `json:"merchant_order_id"`
+	Status          string `json:"status"`
+	Currency        string `json:"currency"`
+	BaseAmount      string `json:"base_amount"`
+	PayAmount       string `json:"pay_amount"`
+	ActualAmount    string `json:"actual_amount"`
+	Overpaid        bool   `json:"overpaid"`
+	MatchedBy       string `json:"matched_by"`
+	BinanceOrderID  string `json:"binance_order_id"`
+	BinanceTxnID    string `json:"binance_txn_id"`
+	PayerID         string `json:"payer_id"`
+	PayerBinanceID  string `json:"payer_binance_id"`
+	CounterpartyID  string `json:"counterparty_id"`
+	PaidAt          int64  `json:"paid_at"`
+	Timestamp       int64  `json:"timestamp,omitempty"` // 本次投递时间，入队时留空
+}
+
+func callbackFor(o *Order, event string) callbackMessage {
+	p := callbackMessage{
+		Event: event, Status: event, OrderID: o.ID, AccountID: o.AccountID,
+		MerchantOrderID: o.MerchantOrderID, Currency: o.Currency,
+		BaseAmount: fmtAmount(o.BaseAmount), PayAmount: fmtAmount(o.PayAmount),
+	}
+	// 旧版队列只记录了事件类型；即使订单后来已支付，过期时也没有实收或付款人信息。
+	if event == "expired" {
+		return p
+	}
 	if o.ActualAmount > 0 {
-		actual = fmtAmount(o.ActualAmount)
+		p.ActualAmount = fmtAmount(o.ActualAmount)
 	}
-	p := map[string]any{
-		"event":             event,
-		"order_id":          o.ID,
-		"account_id":        o.AccountID,
-		"merchant_order_id": o.MerchantOrderID,
-		"status":            o.Status,
-		"currency":          o.Currency,
-		"base_amount":       fmtAmount(o.BaseAmount),
-		"pay_amount":        fmtAmount(o.PayAmount),
-		"actual_amount":     actual,
-		"overpaid":          o.Overpaid,
-		"matched_by":        o.MatchedBy,
-		"binance_order_id":  o.BinanceOrderID,
-		"binance_txn_id":    o.BinanceTxnID,
-		"payer_id":          o.PayerID,
-		"payer_binance_id":  o.PayerBinanceID,
-		"counterparty_id":   o.CounterpartyID,
-		"paid_at":           o.PaidAt,
-		"timestamp":         nowMs(),
+	p.Overpaid, p.MatchedBy, p.PaidAt = o.Overpaid, o.MatchedBy, o.PaidAt
+	p.BinanceOrderID, p.BinanceTxnID = o.BinanceOrderID, o.BinanceTxnID
+	p.PayerID, p.PayerBinanceID, p.CounterpartyID = o.PayerID, o.PayerBinanceID, o.CounterpartyID
+	return p
+}
+
+func (n *Notifier) message(j cbJob) (callbackMessage, error) {
+	if j.Payload != nil {
+		var p callbackMessage
+		err := json.Unmarshal(j.Payload, &p)
+		return p, err
 	}
-	return json.Marshal(p)
+	// 升级前的 paid 和 underpaid 均为终态，可从订单恢复其付款字段。
+	o, err := n.st.OrderByID(j.OrderID)
+	if err != nil {
+		return callbackMessage{}, err
+	}
+	if j.Event != "expired" && j.Event != o.Status {
+		return callbackMessage{}, fmt.Errorf("回调事件 %s 与订单状态 %s 不符", j.Event, o.Status)
+	}
+	return callbackFor(o, j.Event), nil
 }
 
 func (n *Notifier) deliver(j cbJob) {
-	o, err := n.st.OrderByID(j.OrderID)
+	if j.CallbackURL == "" {
+		n.st.CallbackDone(j.ID)
+		return
+	}
+	p, err := n.message(j)
 	if err != nil {
-		log.Printf("[error] 回调找不到订单 %s: %v", j.OrderID, err)
-		n.st.CallbackDone(j.ID)
+		n.retry(j, err.Error())
 		return
 	}
-	if o.CallbackURL == "" {
-		n.st.CallbackDone(j.ID)
-		return
-	}
-	body, err := callbackPayload(o, j.Event)
+	p.Timestamp = nowMs()
+	body, err := json.Marshal(p)
 	if err != nil {
-		n.st.CallbackDone(j.ID)
+		n.retry(j, err.Error())
 		return
 	}
-	ts := strconv.FormatInt(nowMs(), 10)
+	ts := strconv.FormatInt(p.Timestamp, 10)
 	nonce := newNonce()
-	req, err := http.NewRequest("POST", o.CallbackURL, bytes.NewReader(body))
+	req, err := http.NewRequest("POST", j.CallbackURL, bytes.NewReader(body))
 	if err != nil {
 		n.retry(j, fmt.Sprintf("bad url: %v", err))
 		return
@@ -108,7 +137,7 @@ func (n *Notifier) deliver(j cbJob) {
 	resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		n.st.CallbackDone(j.ID)
-		log.Printf("[info] 回调成功 order=%s event=%s → %s", o.ID, j.Event, o.CallbackURL)
+		log.Printf("[info] 回调成功 order=%s event=%s → %s", j.OrderID, j.Event, j.CallbackURL)
 		return
 	}
 	n.retry(j, fmt.Sprintf("HTTP %d", resp.StatusCode))
