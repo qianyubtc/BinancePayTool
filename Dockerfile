@@ -2,7 +2,7 @@
 #   docker build -t bpaygate .
 #   docker run -d -v $(pwd)/data:/data -p 8080:8080 bpaygate
 # /data 内放 config.env（参考 config.example.env），数据库默认也写在 /data。
-FROM golang:1.24-alpine AS build
+FROM golang:1.25-alpine AS build
 WORKDIR /src
 COPY server/ ./server/
 RUN cd server && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bpaygate .

@@ -229,6 +229,20 @@ func (s *Store) CandidateOrders(accountID string, now, graceMs int64) ([]*Order,
 	return out, rows.Err()
 }
 
+// isUSDStable 判断是否为 1:1 等值美元稳定币（USDT / USDC）。
+func isUSDStable(cur string) bool {
+	return cur == "USDT" || cur == "USDC"
+}
+
+// equivalentCurrencies 返回与指定币种 1:1 互通核销的币种集合，用于唯一金额防冲突与冷却。
+func equivalentCurrencies(cfg *Config, currency string) []string {
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if isUSDStable(cur) && cfg != nil && cfg.Currencies["USDT"] && cfg.Currencies["USDC"] {
+		return []string{"USDT", "USDC"}
+	}
+	return []string{cur}
+}
+
 // CreateOrder 分配唯一金额并落库。分配与插入在同一把锁内，杜绝并发撞金额。唯一金额按收款账号隔离。
 func (s *Store) CreateOrder(cfg *Config, accountID, mid, currency string, base int64, ttlSec int64, callbackURL, returnURL string) (*Order, error) {
 	s.mu.Lock()
@@ -267,35 +281,37 @@ func (s *Store) CreateOrder(cfg *Config, accountID, mid, currency string, base i
 
 	taken := map[int64]bool{}
 	graceMs := cfg.ExpiredGrace * 1000
-	rows, err := s.db.Query(`SELECT pay_amount FROM orders WHERE account_id=? AND currency=? AND pay_amount BETWEEN ? AND ?
-		AND (status='pending' OR (status IN ('expired','underpaid') AND expires_at+? > ?))`,
-		accountID, currency, lo, hi, graceMs, now)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
-			rows.Close()
+	for _, eqCur := range equivalentCurrencies(cfg, currency) {
+		rows, err := s.db.Query(`SELECT pay_amount FROM orders WHERE account_id=? AND currency=? AND pay_amount BETWEEN ? AND ?
+			AND (status='pending' OR (status IN ('expired','underpaid') AND expires_at+? > ?))`,
+			accountID, eqCur, lo, hi, graceMs, now)
+		if err != nil {
 			return nil, err
 		}
-		taken[v] = true
-	}
-	rows.Close()
-	rows, err = s.db.Query(`SELECT amount FROM cooldown WHERE currency=? AND amount BETWEEN ? AND ? AND until > ?`,
-		currency, lo, hi, now)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
-			rows.Close()
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			taken[v] = true
+		}
+		rows.Close()
+		rows, err = s.db.Query(`SELECT amount FROM cooldown WHERE currency=? AND amount BETWEEN ? AND ? AND until > ?`,
+			eqCur, lo, hi, now)
+		if err != nil {
 			return nil, err
 		}
-		taken[v] = true
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			taken[v] = true
+		}
+		rows.Close()
 	}
-	rows.Close()
 
 	// 递进式尾数：优先最小的两位档（付款方最多多付 0.0099），
 	// 该档用满自动升到三位、四位档，兼顾「多付最少」与并发容量。
@@ -359,9 +375,18 @@ func (s *Store) CreateOrder(cfg *Config, accountID, mid, currency string, base i
 
 // Finish 用一笔币安流水核销订单（paid 或 underpaid）。以币安 orderId 幂等：已消费返回 false。
 func (s *Store) Finish(o *Order, status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID string, actual int64, cooldownSec int64) (bool, error) {
+	return s.FinishWithCurrency(o, o.Currency, status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID, actual, cooldownSec)
+}
+
+// FinishWithCurrency 用一笔币安流水核销订单并记录实际收款币种（支持 USDT / USDC 1:1 互通入账）。
+func (s *Store) FinishWithCurrency(o *Order, paidCurrency, status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID string, actual int64, cooldownSec int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := nowMs()
+	paidCur := strings.ToUpper(strings.TrimSpace(paidCurrency))
+	if paidCur == "" {
+		paidCur = o.Currency
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -376,9 +401,9 @@ func (s *Store) Finish(o *Order, status, matchedBy, binanceOrderID, binanceTxnID
 	if err != nil || inserted == 0 {
 		return false, err
 	}
-	settled, err := scanOrder(tx.QueryRow(`UPDATE orders SET status=?, matched_by=?, binance_order_id=?, binance_txn_id=?, payer_id=?, payer_name=?, payer_binance_id=?, counterparty_id=?,
+	settled, err := scanOrder(tx.QueryRow(`UPDATE orders SET currency=?, status=?, matched_by=?, binance_order_id=?, binance_txn_id=?, payer_id=?, payer_name=?, payer_binance_id=?, counterparty_id=?,
 		actual_amount=?, paid_at=?, overpaid=? WHERE id=? AND status IN ('pending','expired') RETURNING `+orderCols,
-		status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID,
+		paidCur, status, matchedBy, binanceOrderID, binanceTxnID, payerID, payerName, payerBinanceID, counterpartyID,
 		actual, now, boolInt(actual > o.PayAmount), o.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrState // 本次流水的插入随事务回滚
@@ -389,6 +414,12 @@ func (s *Store) Finish(o *Order, status, matchedBy, binanceOrderID, binanceTxnID
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO cooldown(currency,amount,until) VALUES(?,?,?)`,
 		o.Currency, o.PayAmount, now+cooldownSec*1000); err != nil {
 		return false, err
+	}
+	if paidCur != o.Currency {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO cooldown(currency,amount,until) VALUES(?,?,?)`,
+			paidCur, o.PayAmount, now+cooldownSec*1000); err != nil {
+			return false, err
+		}
 	}
 	if err := enqueueCallback(tx, settled, now); err != nil {
 		return false, err
