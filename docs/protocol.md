@@ -48,7 +48,7 @@ string_to_sign = timestamp + "\n" + nonce + "\n" + SHA256_HEX(body)
 |---|---|---|---|
 | `merchant_order_id` | string | 是 | 商户侧唯一订单号（≤64 字符）；重复返回 `ERR_DUPLICATE` |
 | `account_id` | string | 否 | 收款账号 ID（多账号模式，见 §2.6）；缺省为网关 `config.env` 里的默认账号 `default` |
-| `currency` | string | 是 | 币种，须在网关 `CURRENCIES` 白名单内（如 `USDT`）|
+| `currency` | string | 是 | 币种，须在网关 `CURRENCIES` 白名单内（如 `USDT`）；当网关同时启用 `USDT` 与 `USDC` 时，付款方转任一币种均按 1:1 自动核销，并在成交订单与回调中回写实付币种 |
 | `amount` | string | 是 | 基础金额，>0，小数位 ≤ 网关 `AMOUNT_DECIMALS` |
 | `callback_url` | string | 否 | 支付结果回调地址 |
 | `return_url` | string | 否 | 支付成功后收银页跳转地址（自动附加 `?order_id=&status=`）|
