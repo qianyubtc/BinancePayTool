@@ -261,6 +261,16 @@ func (m *Matcher) validPaymentTime(o *Order, t payTxn, now int64) bool {
 		t.Time < o.ExpiresAt+m.cfg.ExpiredGrace*1000 && t.Time <= now+120*1000
 }
 
+// currencyMatches 允许同币种匹配，且当 USDT 与 USDC 同时启用时按 1:1 美元稳定币互通核销。
+func (m *Matcher) currencyMatches(orderCur, txnCur string) bool {
+	oc := strings.ToUpper(strings.TrimSpace(orderCur))
+	tc := strings.ToUpper(strings.TrimSpace(txnCur))
+	if oc == tc {
+		return true
+	}
+	return isUSDStable(oc) && isUSDStable(tc) && m.cfg.Currencies[oc] && m.cfg.Currencies[tc]
+}
+
 // resolvePayment gives polling and public claims the same binding rules and
 // priority. A claim cannot take an amount assigned to another order, even by
 // supplying its own note. Ambiguous amounts or notes require merchant review.
@@ -270,7 +280,7 @@ func (m *Matcher) resolvePayment(cands []*Order, t payTxn, amt, now int64) (*Ord
 	amountCount, noteCount := 0, 0
 	note := strings.ToUpper(t.Note)
 	for _, o := range cands {
-		if o.Currency != cur || !m.validPaymentTime(o, t, now) {
+		if !m.currencyMatches(o.Currency, cur) || !m.validPaymentTime(o, t, now) {
 			continue
 		}
 		if o.PayAmount == amt {
@@ -321,7 +331,7 @@ func (m *Matcher) applyTxn(as *accountState, t payTxn) error {
 		// underpaid state. Leave it payable, without consuming this transaction.
 		return nil
 	}
-	ok, err := m.st.Finish(o, "paid", matchedBy, t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
+	ok, err := m.st.FinishWithCurrency(o, cur, "paid", matchedBy, t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
 	if errors.Is(err, ErrState) {
 		return nil
 	}
@@ -397,7 +407,8 @@ func (m *Matcher) Claim(o *Order, binanceOrderID string) (claimResult, error) {
 	if err != nil || amt <= 0 {
 		return claimResult{Code: "NOT_FOUND", Status: o.Status}, nil
 	}
-	if strings.ToUpper(t.Currency) != o.Currency {
+	txnCur := strings.ToUpper(strings.TrimSpace(t.Currency))
+	if !m.currencyMatches(o.Currency, txnCur) {
 		return claimResult{Code: "CURRENCY", Status: o.Status}, nil
 	}
 	now = nowMs()
@@ -420,7 +431,7 @@ func (m *Matcher) Claim(o *Order, binanceOrderID string) (claimResult, error) {
 	if matchedBy == "note" && amt < o.BaseAmount {
 		return claimResult{Code: "UNDERPAID", Status: o.Status}, nil
 	}
-	ok, err := m.st.Finish(o, "paid", "claim", t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
+	ok, err := m.st.FinishWithCurrency(o, txnCur, "paid", "claim", t.OrderID, t.TransactionID, payerOf(t), t.PayerInfo.Name, idStr(t.PayerInfo.BinanceID), idStr(t.CounterpartyID), amt, m.cfg.SuffixCooldown)
 	if errors.Is(err, ErrState) {
 		return m.currentClaimResult(o, binanceOrderID, "STATE")
 	}
@@ -430,7 +441,7 @@ func (m *Matcher) Claim(o *Order, binanceOrderID string) (claimResult, error) {
 	if !ok {
 		return m.currentClaimResult(o, binanceOrderID, "CONSUMED")
 	}
-	log.Printf("[info] 订单 %s → paid（回填匹配）account=%s binanceOrderId=%s", o.ID, o.AccountID, t.OrderID)
+	log.Printf("[info] 订单 %s → paid（回填匹配）account=%s binanceOrderId=%s currency=%s", o.ID, o.AccountID, t.OrderID, txnCur)
 	return claimResult{Code: "OK", Status: "paid"}, nil
 }
 
